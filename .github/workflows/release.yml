@@ -38,7 +38,7 @@ jobs:
           install: make mingw-w64-x86_64-gcc
       - name: Build libx3fsak.dll (MinGW-w64)
         shell: msys2 {0}
-        run: make -B -C csrc win
+        run: make -B -C csrc win WIN_CC=gcc
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
