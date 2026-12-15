@@ -10,7 +10,7 @@ readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
 authors = [{ name = "Evan Tchelepi" }]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = ["numpy"]
 keywords = ["x3f", "sigma", "foveon", "quattro", "raw", "camera", "photography"]
 classifiers = [

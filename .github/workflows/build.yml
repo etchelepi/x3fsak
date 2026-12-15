@@ -11,8 +11,9 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false        # one failing Python version does not cancel the others
       matrix:
-        python: ["3.9", "3.13"]
+        python: ["3.10", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
