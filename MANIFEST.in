@@ -1,0 +1,6 @@
+include LICENSE README.md
+include csrc/makefile
+recursive-include csrc *.c *.h
+recursive-include tests *.c *.py
+recursive-include examples *.py
+include x3fsak/libx3fsak.dll

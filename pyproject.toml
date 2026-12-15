@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "x3fsak"
+version = "0.1.0"
+description = "X3F Swiss Army Knife: decode Sigma Foveon Quattro X3F raw layers and CAMF metadata with a small, dependency-free C library"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Evan Tchelepi" }]
+requires-python = ">=3.9"
+dependencies = ["numpy"]
+keywords = ["x3f", "sigma", "foveon", "quattro", "raw", "camera", "photography"]
+classifiers = [
+	"Development Status :: 4 - Beta",
+	"Intended Audience :: Developers",
+	"Intended Audience :: Science/Research",
+	"Operating System :: Microsoft :: Windows",
+	"Operating System :: POSIX :: Linux",
+	"Programming Language :: C",
+	"Programming Language :: Python :: 3",
+	"Topic :: Multimedia :: Graphics",
+	"Topic :: Multimedia :: Graphics :: Capture :: Digital Camera",
+]
+
+[project.optional-dependencies]
+examples = ["opencv-python"]
+test = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/etchelepi/x3fsak"
+Issues = "https://github.com/etchelepi/x3fsak/issues"
+
+[tool.setuptools]
+packages = ["x3fsak"]
+# The library is added per platform in setup.py, so nothing else in the package folder is installed
+include-package-data = false

@@ -1,0 +1,51 @@
+# Builds libx3fsak on Linux and Windows and runs the tests, on every push and pull request.
+# The tests need no camera files (see tests/test_x3fsak.py).
+name: build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the package (compiles libx3fsak.so)
+        run: python -m pip install ".[test]"
+      - name: Test the installed package
+        working-directory: tests
+        run: |
+          python -c "import x3fsak; print('loaded', x3fsak.ImgSet().lib_path)"
+          python -m pytest -v
+      - name: Makefile build, warnings are errors
+        run: make -B -C csrc linux linux_test CC="gcc -Werror"
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: make mingw-w64-x86_64-gcc
+      - name: Build libx3fsak.dll and the C test programs (MinGW-w64), warnings are errors
+        shell: msys2 {0}
+        run: make -B -C csrc win camf_test test test_dbg WIN_CC="gcc -Werror"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install the package (uses the DLL just built)
+        run: python -m pip install ".[test]"
+      - name: Test the installed package
+        working-directory: tests
+        run: |
+          python -c "import x3fsak; print('loaded', x3fsak.ImgSet().lib_path)"
+          python -m pytest -v

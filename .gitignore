@@ -1,0 +1,24 @@
+# Build outputs (libx3fsak.dll is kept: Windows installs use it as is)
+*.o
+*.exe
+*.so
+*.dylib
+csrc/x3fsak_test
+csrc/x3fsak_test_dbg
+build/
+dist/
+wheelhouse/
+*.egg-info/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Camera files: test with your own, do not commit them
+*.X3F
+*.x3f
+*.X3I
+*.x3i
+*.DNG
+*.dng
