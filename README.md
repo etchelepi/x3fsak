@@ -37,6 +37,23 @@ Files from unsupported cameras, and truncated or corrupt files, raise `ValueErro
 library checks every section against the size of the file, so a bad file cannot make it read
 past the end of the buffer.
 
+## Performance
+
+Time to decode all three layers of one file with `extract_raw_data`, including reading the file
+from the operating system's file cache. Medians of 5 runs on an AMD Ryzen 9 7950X, Windows 11:
+
+| Camera | File size | 1 thread | 2 threads |
+|---|---|---|---|
+| sd Quattro | about 50 MB | 103–108 ms | 67–71 ms |
+| sd Quattro H | 63–68 MB | 136–149 ms | 91–99 ms |
+
+Decoding only the CAMF metadata with `extract_camf_data` takes 6–8 ms.
+
+The decoder reads each Huffman code in one step from a 4096-entry lookup table. With 2 threads,
+one thread decodes the full-resolution top layer while the other decodes the bottom and middle
+layers and the CAMF. 4 threads are no faster than 2 for a single image. To convert many files,
+use `threads=1` and decode one file per CPU core.
+
 ## Install
 
 ```
