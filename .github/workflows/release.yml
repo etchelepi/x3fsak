@@ -28,6 +28,27 @@ jobs:
           name: linux-wheel
           path: dist/*.whl
 
+  macos-wheels:
+    runs-on: macos-latest       # Apple Silicon; the Intel wheel is cross-compiled and tested under Rosetta
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build macOS wheels (Apple Silicon and Intel) and test them
+        run: |
+          python -m pip install cibuildwheel
+          python -m cibuildwheel --output-dir dist
+        env:
+          CIBW_BUILD: cp312-macosx_*
+          CIBW_ARCHS_MACOS: arm64 x86_64
+          CIBW_TEST_REQUIRES: pytest
+          CIBW_TEST_COMMAND: python -m pytest {project}/tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-wheels
+          path: dist/*.whl
+
   windows-wheel:
     runs-on: windows-latest
     steps:
@@ -72,7 +93,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux-wheel, windows-wheel, sdist]
+    needs: [linux-wheel, macos-wheels, windows-wheel, sdist]
     runs-on: ubuntu-latest
     permissions:
       contents: write

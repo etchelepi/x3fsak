@@ -50,3 +50,18 @@ jobs:
         run: |
           python -c "import x3fsak; print('loaded', x3fsak.ImgSet().lib_path)"
           python -m pytest -v
+
+  macos:
+    runs-on: macos-latest       # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install the package (compiles the library with clang)
+        run: python -m pip install ".[test]"
+      - name: Test the installed package
+        working-directory: tests
+        run: |
+          python -c "import x3fsak; print('installed', x3fsak.__file__)"
+          python -m pytest -v

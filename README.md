@@ -63,9 +63,10 @@ pip install git+https://github.com/etchelepi/x3fsak
 - **Windows (64-bit):** the package includes a prebuilt `libx3fsak.dll`, so no compiler is needed.
 - **Linux:** pip compiles the library during the install, so a C compiler is needed
   (for example `sudo apt install gcc`).
-- **macOS:** not tested.
+- **macOS:** pip compiles the library during the install, so Apple's command line tools are
+  needed (`xcode-select --install`). It is built and tested on Apple Silicon by GitHub Actions.
 
-Wheels for Windows and Linux are attached to each
+Wheels for Windows, Linux and macOS (Apple Silicon and Intel) are attached to each
 [GitHub release](https://github.com/etchelepi/x3fsak/releases); install one with
 `pip install <wheel URL>`, which needs no compiler.
 
