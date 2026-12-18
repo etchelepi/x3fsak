@@ -38,8 +38,9 @@
 
 /*Version of the exported functions and structs, returned by x3fsak_api_version(). Bump it when
   an exported signature or a struct that Python mirrors changes; the x3fsak Python package checks it.
-  2: file / buffer sizes passed to extract_x3_dictionary_buf and extract_x3_raw_buf(_mt), which return 0 / -1*/
-#define X3FSAK_API_VERSION	2
+  2: file / buffer sizes passed to extract_x3_dictionary_buf and extract_x3_raw_buf(_mt), which return 0 / -1
+  3: extract_x3_raw_buf_split*/
+#define X3FSAK_API_VERSION	3
 
 /******************************************************************************
 * INCLUDE SECTION
@@ -108,6 +109,15 @@ int  extract_x3_raw_buf(uint8_t* raw_file, uint64_t file_size, X3_DIRECTORY *x3f
   cannot be decoded: no supported RAW / CAMF section, a corrupt huffman table, a section or layer that
   does not fit file_size, or a corrupt layer / CAMF stream. Nothing is read past file_size.*/
 int  extract_x3_raw_buf_mt(uint8_t* raw_file, uint64_t file_size, X3_DIRECTORY *x3f_directory,X3_RAW_DATA* raw_data,X3_CAMF_DATA* x3_camf_data, int threads);
+/*Fastest decode of one image, using up to threads threads (any number, up to 256). Each layer's
+  Huffman stream and the CAMF are cut into pieces decoded in parallel: the code resynchronises
+  within a few symbols, so the pieces can be lined up afterwards, and each piece is added up into
+  the output as soon as it lines up. The output is identical to extract_x3_raw_buf_mt. Best at the
+  number of physical cores (16 on a Ryzen 9 7950X: ~9 ms for an sd Quattro H file); SMT threads
+  don't help. Its decode loop is also leaner than extract_x3_raw_buf_mt's, so even for batch work
+  a few threads per image use less CPU in total than extract_x3_raw_buf_mt with 1.
+  threads <= 2 is the same as extract_x3_raw_buf_mt. Returns 0 or -1 as extract_x3_raw_buf_mt.*/
+int  extract_x3_raw_buf_split(uint8_t* raw_file, uint64_t file_size, X3_DIRECTORY *x3f_directory,X3_RAW_DATA* raw_data,X3_CAMF_DATA* x3_camf_data, int threads);
 
 
 

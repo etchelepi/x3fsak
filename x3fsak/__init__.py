@@ -3,6 +3,7 @@
 
 	lib = ImgSet()                                   # finds libx3fsak, see find_lib()
 	bottom, middle, top, camf = lib.extract_raw_data(np.fromfile(path, dtype=np.uint8))
+	# or lib.extract_raw_data_fast(...): the same result, decoded on every CPU
 	wb = lib.get_camf_matrix(camf, "SunlightWBGain")
 """
 import ctypes
@@ -21,7 +22,8 @@ import numpy as np
 # #############################################################################
 LIB_ENV_VAR		= "X3FSAK_LIB"
 # Must match X3FSAK_API_VERSION in csrc/x3fsak.h (the argument lists below are written for it)
-X3FSAK_API_VERSION	= 2
+X3FSAK_API_VERSION	= 3
+FAST_DEFAULT_THREADS	= 16	# extract_raw_data_fast's default cap (see there)
 LIB_NAME		= {"win32": "libx3fsak.dll", "darwin": "libx3fsak.dylib"}.get(sys.platform, "libx3fsak.so")
 _HERE			= os.path.dirname(os.path.abspath(__file__))
 
@@ -313,6 +315,11 @@ class ImgSet(object):
 		self.__extract_x3_raw_buf_mt = clib.extract_x3_raw_buf_mt
 		self.__extract_x3_raw_buf_mt.argtypes = [POINTER(c_uint8),c_uint64,POINTER(X3_DIRECTORY),POINTER(X3_RAW_DATA),POINTER(X3_CAMF_DATA),c_int]
 		self.__extract_x3_raw_buf_mt.restype = c_int
+		# int extract_x3_raw_buf_split(same arguments as _mt);  0 or -1
+		# threads: any number; each layer's Huffman stream is cut into pieces decoded in parallel
+		self.__extract_x3_raw_buf_split = clib.extract_x3_raw_buf_split
+		self.__extract_x3_raw_buf_split.argtypes = self.__extract_x3_raw_buf_mt.argtypes
+		self.__extract_x3_raw_buf_split.restype = c_int
 		#######################################################################
 		# Functions that are only for use within the class
 		# void get_dir_entry (X3_DIRECTORY *x3f_directory, X3_DIRECTORY_INDEX *x3_indexes) {
@@ -499,6 +506,21 @@ class ImgSet(object):
 	# in parallel (ctypes releases the GIL during the call, so Python threads work for that).
 	# #########################################################################
 	def extract_raw_data(self,file_buffer,threads=2):
+		return self.__extract(self.__extract_x3_raw_buf_mt,file_buffer,threads)
+
+	# #########################################################################
+	# The same as extract_raw_data (identical output), as fast as possible: the
+	# layers and CAMF are cut into pieces decoded on up to `threads` threads.
+	# Best at the number of physical cores (SMT threads don't help, and 32 on a
+	# 16 core CPU is slower than 16), so the default is the logical CPU count
+	# capped at FAST_DEFAULT_THREADS.
+	# #########################################################################
+	def extract_raw_data_fast(self,file_buffer,threads=None):
+		if threads is None:
+			threads = min(os.cpu_count() or 4, FAST_DEFAULT_THREADS)
+		return self.__extract(self.__extract_x3_raw_buf_split,file_buffer,threads)
+
+	def __extract(self,decode,file_buffer,threads):
 		#Read the directory and find the RAW and CAMF entries (get_dir_entry in C returns their indexes)
 		file_buffer,file_buf_ptr,directory,directory_index = self.__read_directory(file_buffer)
 		#get_dir_entry sets an index to 0xFF (X3_DIR_INDEX_NONE) when the section is missing
@@ -539,7 +561,7 @@ class ImgSet(object):
 		camf_data.data 				= layer_camf.ctypes.data_as(POINTER(c_uint8))
 		
 
-		status = self.__extract_x3_raw_buf_mt(file_buf_ptr,file_buffer.nbytes,byref(directory),byref(raw_data),byref(camf_data),int(threads))
+		status = decode(file_buf_ptr,file_buffer.nbytes,byref(directory),byref(raw_data),byref(camf_data),int(threads))
 		if status != 0:
 			raise ValueError("libx3fsak could not decode this file: it is truncated or corrupt (status %d)" % status)
 

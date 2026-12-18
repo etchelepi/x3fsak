@@ -39,20 +39,37 @@ past the end of the buffer.
 
 ## Performance
 
-Time to decode all three layers of one file with `extract_raw_data`, including reading the file
-from the operating system's file cache. Medians of 5 runs on an AMD Ryzen 9 7950X, Windows 11:
+Decode times for one file in Python, with the file already in memory; reading a file from the
+operating system's file cache adds about 11–12 ms. Medians over 96 sample files (29 sd Quattro,
+67 sd Quattro H; for each file the median of 5 runs) on an AMD Ryzen 9 7950X (16 cores), Windows 11:
 
-| Camera | File size | 1 thread | 2 threads |
-|---|---|---|---|
-| sd Quattro | about 50 MB | 103–108 ms | 67–71 ms |
-| sd Quattro H | 63–68 MB | 136–149 ms | 91–99 ms |
+| Camera | File size | `extract_raw_data`<br>1 thread | 2 threads | `extract_raw_data_fast`<br>4 threads | 8 threads | 16 threads |
+|---|---|---|---|---|---|---|
+| sd Quattro | 51–56 MB | 106 ms | 65 ms | 24 ms | 14 ms | 12 ms |
+| sd Quattro H | 58–76 MB | 122 ms | 77 ms | 32 ms | 19 ms | 15 ms |
 
-Decoding only the CAMF metadata with `extract_camf_data` takes 6–8 ms.
+Decoding only the CAMF metadata with `extract_camf_data` takes 6.5 ms (sd Quattro) to 8 ms
+(sd Quattro H). The times include the Python call, which allocates the output arrays; the C
+decoder alone is a few milliseconds faster at 16 threads.
 
-The decoder reads each Huffman code in one step from a 4096-entry lookup table. With 2 threads,
-one thread decodes the full-resolution top layer while the other decodes the bottom and middle
-layers and the CAMF. 4 threads are no faster than 2 for a single image. To convert many files,
-use `threads=1` and decode one file per CPU core.
+`extract_raw_data` with 1 or 2 threads, or `extract_raw_data_fast` with 4 threads or fewer, is
+fast enough for nearly every use, including showing images in a viewer, and leaves the other
+cores free. More threads are for when one image is needed as fast as possible and the CPU has
+nothing else to do.
+
+How the two decoders work:
+
+- `extract_raw_data` reads each Huffman code in one step from a 4096-entry lookup table. With
+  2 threads, one thread decodes the full-resolution top layer while the other decodes the bottom
+  and middle layers and the CAMF. 4 threads are no faster than 2.
+- `extract_raw_data_fast` cuts each layer's Huffman stream and the CAMF into pieces and decodes
+  them in parallel. Its output is identical to `extract_raw_data` (checked on all 96 files). It
+  is fastest at the number of physical cores; SMT threads don't help. Its decode loop is also
+  leaner, so it needs less CPU time in total: at 4 threads, about 106 ms of CPU against about
+  120 ms for `extract_raw_data` with `threads=1`.
+
+To convert many files, decode several at once, each with `extract_raw_data(buf, threads=1)` or
+`extract_raw_data_fast(buf, 4)`. The second gets more images per second for the same CPU.
 
 ## Install
 
@@ -97,6 +114,22 @@ Decodes a whole X3F. `file_buffer` is the file as a uint8 numpy array, for examp
 `threads` is how many threads the decoder uses for one file. 2 (the default) is about as fast
 as 4 for a single image. Use 1 when converting many files, and run one file per CPU core in
 parallel instead: `ctypes` releases the GIL during the call, so ordinary Python threads work.
+
+### `extract_raw_data_fast(file_buffer, threads=None)`
+
+The same as `extract_raw_data`, with the same output, decoded on up to `threads` threads
+(default: the number of logical CPUs, at most 16). The default is for when one image is needed as
+fast as possible and the CPUs are free; set `threads` to the number of physical cores for the best
+time. With 4 threads or fewer it is still several times faster than `extract_raw_data` (see
+[Performance](#performance)) and leaves the other cores for other work, which is the better
+choice in most programs.
+
+How it works: a Huffman decoder started at an arbitrary bit lands back on the real symbol
+boundaries within a few symbols. Each piece is decoded from a guessed start and lined up with the
+piece before it where their boundaries meet; the thread that decoded it then adds up its pixel
+differences into the output while they are still in its cache. If the pieces don't line up, as can happen with a damaged file, that layer is decoded
+the normal way, so a corrupt file gives the same result or error as `extract_raw_data`.
+`threads` of 2 or fewer is the same as `extract_raw_data`.
 
 ### `extract_camf_data(file_buffer)`
 

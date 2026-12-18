@@ -1038,3 +1038,979 @@ int extract_x3_raw_buf_mt(uint8_t* raw_file, uint64_t file_size, X3_DIRECTORY *x
 	}
 	return 0;
 }
+
+/******************************************************************************
+*******************************************************************************
+* Split decode: every CPU on one image (extract_x3_raw_buf_split)
+*******************************************************************************
+*******************************************************************************
+* A layer is one Huffman coded stream of pixel differences, so it can't be cut
+* at known places. But the code resynchronises: a decoder started at any bit
+* lands on the true symbol boundaries after a few symbols (at most ~131 seen on
+* Quattro files). So each stream (the three layers and CAMF) is cut into byte
+* ranges ("chunks"), and a pool of threads works through them:
+*
+*  decode        A job decodes the symbols that start inside its chunk, keeping
+*                the differences (it doesn't know where in the image it is) and
+*                the bit positions of its first SPLIT_SYNC_MAX symbols.
+*  sync          As soon as chunk j is decoded and chunk j-1 is right (chunk 0
+*                starts at the real start), chunk j-1 decodes on from its end
+*                until it reaches a symbol start chunk j also saw: from there
+*                chunk j is right too. That numbers chunk j-1's pixels, gives
+*                its row starts (the first two pixels of a row continue from the
+*                row two above) and the pixels before chunk j.
+*  add up        Chunk j-1 is then added up into the layer (each pixel is the
+*                one two to its left plus its difference; CAMF: the byte before
+*                plus its difference), by preference on the thread that decoded
+*                it while the differences are still in that CPU's cache. The
+*                buffers are reused, so the differences don't make a round trip
+*                through main memory, and the output is written once.
+*
+* The result is bit-identical to extract_layer_v3 / extract_camf. If anything
+* doesn't line up (no resync, a corrupt stream, too few symbols) that stream is
+* decoded again the normal way, which also gives the normal error handling.
+******************************************************************************/
+#define SPLIT_SYNC_MAX		4096	/*symbol starts a chunk records for the sync*/
+#define SPLIT_FIX_MAX		65536	/*symbols the sync may decode past a chunk's end*/
+#define SPLIT_MIN_CHUNK		(64*1024)	/*bytes: smaller chunks cost more than they save*/
+#ifndef SPLIT_CHUNK_BYTES
+#define SPLIT_CHUNK_BYTES	(128*1024)	/*coded bytes per chunk: its differences fit a CPU's L2 cache*/
+#endif
+#define SPLIT_CHUNKS_PER_THREAD	3	/*and at least this many chunks per thread*/
+#define SPLIT_MAX_THREADS	256
+
+/*A difference buffer. Each thread keeps the ones it is done with and reuses them*/
+typedef struct split_buf {
+	struct split_buf *next;
+	uint16_t *deltas;
+	int64_t cap;
+	int64_t starts[SPLIT_SYNC_MAX];	/*bit positions of the chunk's first symbols*/
+} SPLIT_BUF;
+
+/*The bulk decode's table: len[code] is the symbol's length in bits (code and data, 0: not a code), and
+  the difference is ((the symbol's last bits) & mask + add) mod 2^16, with ma = mask << 16 | add. A short
+  symbol (all in the code) has mask 0 and add its value; a long one has its data bits mask, and add
+  0 (positive) or -mask (negative). Branch free: the long/short test mispredicts too often*/
+typedef struct split_lut {
+	uint8_t len[1 << FAST_HUFF_LUT_SIZE];
+	uint32_t ma[1 << FAST_HUFF_LUT_SIZE];
+} SPLIT_LUT;
+
+static void split_lut_build (const HUFF_LUT *lut, SPLIT_LUT *f) {
+	int i;
+	for (i = 0; i < (1 << FAST_HUFF_LUT_SIZE); i++) {
+		int len = lut->codedata_len[i];
+		uint32_t mask = 0, add;
+		if (len <= FAST_HUFF_LUT_SIZE) {
+			add = (uint16_t)lut->code_mask[i];
+		} else {
+			mask = (uint32_t)lut->code_mask[i];
+			add = lut->sign_mask[i] ? 0 : (uint16_t)(0u - mask);
+		}
+		f->len[i] = (uint8_t)len;
+		f->ma[i] = (mask << 16) | add;
+	}
+}
+
+#define SPLIT_SYM_MAX	23	/*longest symbol: 8 bit code + 15 data bits (huff_lut_build)*/
+
+/*8 bytes, big endian (compilers make this one load and a byte swap)*/
+static inline uint64_t split_load64 (const uint8_t *p) {
+	return ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32) |
+	       ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) | ((uint64_t)p[6] << 8) | (uint64_t)p[7];
+}
+
+enum { SC_TODO, SC_DECODING, SC_DECODED, SC_READY, SC_ADDING, SC_DONE };
+
+typedef struct split_chunk {
+	const uint8_t *stream;		/*the layer's coded data*/
+	int data_avail;				/*bytes readable from stream*/
+	int64_t start_bit, end_bit;	/*decode the symbols that start in [start_bit, end_bit)*/
+	const HUFF_LUT *lut;
+	const SPLIT_LUT *flut;		/*for the bulk*/
+	int layer;
+	int last;					/*the stream's last chunk*/
+	uint16_t dsum;				/*CAMF: the sum of all its differences (mod 2^16)*/
+	SPLIT_BUF *buf;				/*the differences, while the chunk has them*/
+	int64_t count;				/*differences in buf*/
+	int nstarts;
+	int64_t end_pos;			/*the first symbol start at or past end_bit*/
+	int status;					/*0 ok, -1 corrupt or out of memory*/
+	int64_t first;				/*first good symbol (after the sync)*/
+	int64_t a, b;				/*the layer's pixels [a, b) are differences first, first + 1, ...*/
+	uint16_t cur[2];			/*pixel values before a in a's row, by column parity*/
+	int state;					/*SC_..., changed under the lock*/
+	int owner;					/*the thread that decoded it*/
+} SPLIT_CHUNK;
+
+typedef struct split_reader {
+	const uint8_t *stream;
+	int data_avail;
+	int32_t index;
+	int32_t bits;
+	uint64_t shifter;
+} SPLIT_READER;
+
+static void split_reader_init (SPLIT_READER *r, const uint8_t *stream, int data_avail, int64_t bit_pos) {
+	r->stream = stream;
+	r->data_avail = data_avail;
+	r->index = (int32_t)(bit_pos >> 3);
+	r->bits = 0;
+	r->shifter = 0;
+	{
+		const uint8_t *data_stream = stream;
+		int32_t index = r->index, bits = r->bits;
+		uint64_t shifter = r->shifter;
+		UPDATE_BUFFER();
+		r->index = index; r->bits = bits; r->shifter = shifter;
+	}
+	r->bits -= (int32_t)(bit_pos & 7);	/*drop the bits before bit_pos*/
+}
+
+/*Bit position of the next symbol*/
+#define SPLIT_POS(index, bits)	((int64_t)(index) * 8 - (bits))
+
+/*Decode one symbol at the reader: returns 0 and the difference, or -1 for a code that isn't in the table*/
+static inline int split_symbol (const HUFF_LUT *lut, uint64_t shifter, int32_t *bits, uint16_t *delta) {
+	uint32_t code = (uint32_t)(shifter >> (*bits - FAST_HUFF_LUT_SIZE)) & ((1u << FAST_HUFF_LUT_SIZE) - 1);
+	int32_t len = lut->codedata_len[code];
+	int32_t mask, d;
+	if (len == 0) {
+		return -1;
+	}
+	*bits -= len;
+	if (len <= FAST_HUFF_LUT_SIZE) {
+		*delta = (uint16_t)lut->code_mask[code];
+	} else {
+		mask = lut->code_mask[code];
+		d = (int32_t)((shifter >> *bits) & (uint32_t)mask);
+		*delta = (uint16_t)(lut->sign_mask[code] ? d : 0 - (mask - d));
+	}
+	return 0;
+}
+
+/*Room for at least n more differences in the chunk. Returns 0, or -1 when out of memory*/
+static int split_reserve (SPLIT_CHUNK *c, int64_t n) {
+	SPLIT_BUF *b = c->buf;
+	if (b->cap - c->count < n) {
+		int64_t cap = b->cap + b->cap / 2 + n;
+		uint16_t *p = realloc(b->deltas, (size_t)cap * sizeof(uint16_t));
+		if (p == NULL) {
+			return -1;
+		}
+		b->deltas = p;
+		b->cap = cap;
+	}
+	return 0;
+}
+
+static int split_push (SPLIT_CHUNK *c, uint16_t delta) {
+	if (split_reserve(c, 1) != 0) {
+		return -1;
+	}
+	c->buf->deltas[c->count++] = delta;
+	return 0;
+}
+
+#define SPLIT_BLOCK 4096	/*symbols decoded between buffer room checks (even)*/
+
+/*Decoding a chunk: the symbols that start in it, in three parts:
+  1. the first SPLIT_SYNC_MAX symbols, recording where each starts (for the sync)
+  2. the bulk: no per symbol bookkeeping and no branch that depends on the data, see SPLIT_BULK
+  3. the last few symbols, with the exact end test*/
+
+/*Part 2's bit buffer: bb holds cnt (>= 56 after a refill) bits, the stream's bits [P*8 - cnt, P*8). The
+  refill has no branch (F. Giesen's method); then two symbols (2 x SPLIT_SYM_MAX <= 56 bits). Both start
+  inside the chunk while P*8 + 2*SPLIT_SYM_MAX <= end_bit, and the load stays in the data while
+  P + 8 <= data_avail: so it runs while P <= Pmax*/
+typedef struct split_bulk {
+	const uint8_t *s;
+	const SPLIT_LUT *f;
+	int64_t P, Pmax;
+	uint64_t bb;
+	int cnt;
+} SPLIT_BULK;
+
+/*Part 1. Returns 1 when part 2 follows (*pos: the next symbol), else 0 (done, c->status is the result)*/
+static int split_decode_start (SPLIT_CHUNK *c, int64_t *next) {
+	const uint8_t *data_stream = c->stream;
+	const HUFF_LUT *lut = c->lut;
+	int data_avail = c->data_avail;
+	int64_t end_bit = c->end_bit;
+	int64_t *starts = c->buf->starts;
+	SPLIT_READER r;
+	int32_t index, bits;
+	uint64_t shifter;
+	int64_t pos;
+	uint16_t delta;
+
+	split_reader_init(&r, c->stream, c->data_avail, c->start_bit);
+	index = r.index; bits = r.bits; shifter = r.shifter;
+	c->status = -1;
+	c->count = 0;
+	c->nstarts = 0;
+	if (split_reserve(c, SPLIT_SYNC_MAX) != 0) {
+		return 0;
+	}
+	while (c->nstarts < SPLIT_SYNC_MAX) {
+		UPDATE_BUFFER();
+		pos = SPLIT_POS(index, bits);
+		if (pos >= end_bit) {
+			c->end_pos = pos;
+			c->status = 0;
+			return 0;
+		}
+		if (split_symbol(lut, shifter, &bits, &delta) != 0) {
+			if (c->start_bit == 0) {
+				return 0;	/*the first chunk starts at a real symbol: corrupt*/
+			}
+			/*Not a code: this chain of symbols is off the real one (a table that doesn't use every code,
+			  like CAMF's). Start again one bit on. On the real chain this is corruption, which the sync
+			  then finds*/
+			c->nstarts = 0;
+			c->count = 0;
+			split_reader_init(&r, c->stream, c->data_avail, pos + 1);
+			index = r.index; bits = r.bits; shifter = r.shifter;
+			continue;
+		}
+		starts[c->nstarts++] = pos;
+		c->buf->deltas[c->count++] = delta;
+	}
+	*next = SPLIT_POS(index, bits);
+	return 1;
+}
+
+/*Part 2 set up at bit pos. Returns 0 when the chunk is too short for it*/
+static int split_bulk_init (SPLIT_CHUNK *c, int64_t pos, SPLIT_BULK *B) {
+	B->s = c->stream;
+	B->f = c->flut;
+	B->Pmax = (c->end_bit - 2 * SPLIT_SYM_MAX) >> 3;
+	if (B->Pmax > (int64_t)c->data_avail - 8) {
+		B->Pmax = (int64_t)c->data_avail - 8;
+	}
+	B->P = pos >> 3;
+	if (B->P + 7 > B->Pmax) {
+		return 0;
+	}
+	B->bb = split_load64(B->s + B->P) << (pos & 7);
+	B->P += 7;
+	B->cnt = 56 - (int)(pos & 7);
+	return 1;
+}
+
+/*One symbol from bit buffer bb: its length to l (0: not a code), its difference to dst*/
+#define SPLIT_BULK_SYMBOL(bb, f, l, dst) { \
+		uint32_t code_ = (uint32_t)((bb) >> (64 - FAST_HUFF_LUT_SIZE)); \
+		uint32_t ma_ = (f)->ma[code_]; \
+		l = (f)->len[code_]; \
+		dst = (uint16_t)((((uint32_t)((bb) >> ((64 - (l)) & 63))) & (ma_ >> 16)) + ma_); \
+		bb <<= (l); }
+
+#define SPLIT_BULK_REFILL(B) { \
+		(B).bb |= split_load64((B).s + (B).P) >> (B).cnt; \
+		(B).P += (63 - (B).cnt) >> 3; \
+		(B).cnt |= 56; }
+
+/*Part 2, one chunk: until it is done. Returns the next symbol's position, or -1 when out of memory. At a
+  symbol that isn't a code it stops at the start of that block of symbols: part 3 then decodes the rest
+  exactly*/
+static int64_t split_bulk_one (SPLIT_CHUNK *c, SPLIT_BULK *B) {
+	SPLIT_BULK b = *B;
+	while (b.P <= b.Pmax) {
+		int64_t n, block_pos = b.P * 8 - b.cnt;
+		uint16_t *d;
+		int bad = 0;
+		if (split_reserve(c, SPLIT_BLOCK) != 0) {
+			return -1;
+		}
+		d = c->buf->deltas + c->count;
+		for (n = 0; n < SPLIT_BLOCK && b.P <= b.Pmax; n += 2) {
+			int l1, l2;
+			SPLIT_BULK_REFILL(b);
+			SPLIT_BULK_SYMBOL(b.bb, b.f, l1, d[n]);
+			SPLIT_BULK_SYMBOL(b.bb, b.f, l2, d[n + 1]);
+			b.cnt -= l1 + l2;
+			if (l1 == 0 || l2 == 0) {
+				bad = 1;
+				break;
+			}
+		}
+		if (bad) {
+			return block_pos;
+		}
+		c->count += n;
+	}
+	return b.P * 8 - b.cnt;
+}
+
+/*Part 3: from bit pos to the chunk's end, exactly*/
+static void split_decode_end (SPLIT_CHUNK *c, int64_t pos) {
+	const uint8_t *data_stream = c->stream;
+	const HUFF_LUT *lut = c->lut;
+	int data_avail = c->data_avail;
+	int64_t end_bit = c->end_bit;
+	SPLIT_READER r;
+	int32_t index, bits;
+	uint64_t shifter;
+	uint16_t delta;
+
+	split_reader_init(&r, c->stream, c->data_avail, pos);
+	index = r.index; bits = r.bits; shifter = r.shifter;
+	for (;;) {
+		UPDATE_BUFFER();
+		pos = SPLIT_POS(index, bits);
+		if (pos >= end_bit) {
+			break;
+		}
+		if (split_symbol(lut, shifter, &bits, &delta) != 0) {
+			if (c->last) {
+				break;	/*the stream ends here (CAMF: after the payload). Enough symbols before? see split_advance*/
+			}
+			return;		/*not a code of this table: corrupt (or the fallback will say)*/
+		}
+		if (split_push(c, delta) != 0) {
+			return;
+		}
+	}
+	c->end_pos = pos;
+	c->status = 0;
+}
+
+/*Decode chunk c*/
+static void split_decode_chunk (SPLIT_CHUNK *c) {
+	SPLIT_BULK B;
+	int64_t pos;
+	if (!split_decode_start(c, &pos)) {
+		return;
+	}
+	if (split_bulk_init(c, pos, &B)) {
+		pos = split_bulk_one(c, &B);
+		if (pos < 0) {
+			return;		/*out of memory: status -1*/
+		}
+	}
+	split_decode_end(c, pos);
+}
+
+/*Sync: chunk prev is right; decode on from its end until a symbol start of next. Returns 0, or -1*/
+static int split_sync (SPLIT_CHUNK *prev, SPLIT_CHUNK *next) {
+	const uint8_t *data_stream = prev->stream;
+	int data_avail = prev->data_avail;
+	const int64_t *starts = next->buf->starts;
+	SPLIT_READER r;
+	int32_t index, bits;
+	uint64_t shifter;
+	int64_t pos = prev->end_pos;
+	int k = 0, fixed = 0;
+	uint16_t delta;
+
+	split_reader_init(&r, prev->stream, prev->data_avail, pos);
+	index = r.index; bits = r.bits; shifter = r.shifter;
+	for (;;) {
+		while (k < next->nstarts && starts[k] < pos) {
+			k++;
+		}
+		if (k == next->nstarts || fixed > SPLIT_FIX_MAX) {
+			return -1;	/*no resync inside what next recorded*/
+		}
+		if (starts[k] == pos) {
+			next->first = k;
+			return 0;
+		}
+		UPDATE_BUFFER();
+		if (split_symbol(prev->lut, shifter, &bits, &delta) != 0 || split_push(prev, delta) != 0) {
+			return -1;
+		}
+		prev->dsum = (uint16_t)(prev->dsum + delta);
+		fixed++;
+		pos = SPLIT_POS(index, bits);
+	}
+}
+
+/*A layer being split: its chunks and output*/
+typedef struct split_layer {
+	X3_RAW_LAYER *out;
+	uint16_t seed;
+	int nchunks;
+	SPLIT_CHUNK *chunks;
+	int front;					/*chunks before it are synced and numbered*/
+	int status;					/*0 split, 1 decoded whole, -1 the split failed (decode it whole after)*/
+	int64_t need;				/*pixels*/
+	uint16_t *row_start;		/*rows x 2: the finished first two pixels of each row*/
+	uint8_t *bytes;				/*CAMF: its output (each byte is the one before plus its difference)*/
+} SPLIT_LAYER;
+
+/*The whole split decode*/
+typedef struct split_ctx {
+	SPLIT_LAYER layers[4];		/*bottom, middle, top, CAMF*/
+	EXTRACT_MT_ARGS *whole[4];	/*whole streams (CAMF, layers too small to split): taken first*/
+	int nwhole, next_whole;
+	SPLIT_CHUNK **jobs;			/*chunks, in decode order*/
+	int njobs, next_job;
+	SPLIT_CHUNK **ready;		/*chunks that can be added up, oldest first*/
+	int ready_head, ready_tail;
+	int outstanding;			/*whole streams and chunks not finished*/
+	int64_t cap0;				/*first size of a difference buffer*/
+	SPLIT_LUT flut, camf_flut;
+	SPLIT_BUF *spare[SPLIT_MAX_THREADS];	/*each thread's buffers, only it uses them*/
+	#if THREADED
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	#endif
+} SPLIT_CTX;
+
+typedef struct split_warg {
+	SPLIT_CTX *ctx;
+	int id;
+} SPLIT_WARG;
+
+static void split_buf_put (SPLIT_CTX *ctx, int id, SPLIT_CHUNK *c) {
+	if (c->buf != NULL) {
+		c->buf->next = ctx->spare[id];
+		ctx->spare[id] = c->buf;
+		c->buf = NULL;
+	}
+}
+
+static SPLIT_BUF* split_buf_get (SPLIT_CTX *ctx, int id) {
+	SPLIT_BUF *b = ctx->spare[id];
+	if (b != NULL) {
+		ctx->spare[id] = b->next;
+		return b;
+	}
+	b = malloc(sizeof(SPLIT_BUF));
+	if (b == NULL) {
+		return NULL;
+	}
+	b->cap = ctx->cap0;
+	b->deltas = malloc((size_t)b->cap * sizeof(uint16_t));
+	if (b->deltas == NULL) {
+		b->cap = 0;
+	}
+	return b;
+}
+
+/*Under the lock: the split of layer L failed. Drop its chunks that wait (the rest are dropped as
+  they finish), the layer is decoded whole after*/
+static void split_fail_layer (SPLIT_CTX *ctx, SPLIT_LAYER *L, int id) {
+	int j;
+	L->status = -1;
+	for (j = 0; j < L->nchunks; j++) {
+		SPLIT_CHUNK *c = &L->chunks[j];
+		if (c->state == SC_DECODED || c->state == SC_READY) {
+			split_buf_put(ctx, id, c);
+			c->state = SC_DONE;
+			ctx->outstanding--;
+		}
+	}
+}
+
+/*Under the lock: chunk c of L is synced, so its pixels [a, b) are known. Work out the row starts in
+  it and the pixels before the next chunk, and mark it ready*/
+static void split_finish_chunk (SPLIT_CTX *ctx, SPLIT_LAYER *L, int j) {
+	SPLIT_CHUNK *c = &L->chunks[j];
+	int64_t cols = L->bytes != NULL ? 1 : L->out->dim[0];
+	int64_t a = c->a, b = c->a + (c->count - c->first), r, s, i;
+	const uint16_t *d = c->buf->deltas + c->first - a;	/*d[g]: the difference of pixel g*/
+	uint16_t cur[2] = {0, 0};
+	int k;
+	if (b > L->need) b = L->need;
+	if (a > b) a = b;
+	c->b = b;
+	if (L->bytes != NULL) {	/*CAMF: the next chunk starts from this one's last byte*/
+		if (j + 1 < L->nchunks) {	/*not the last chunk: all its differences after first count*/
+			uint16_t v = (uint16_t)(c->cur[0] + c->dsum);
+			for (i = 0; i < c->first; i++) {
+				v = (uint16_t)(v - c->buf->deltas[i]);
+			}
+			L->chunks[j + 1].cur[0] = v;
+		}
+		c->state = SC_READY;
+		ctx->ready[ctx->ready_tail++] = c;
+		return;
+	}
+	for (r = a / cols; r * cols < b; r++) {
+		for (k = 0; k < 2; k++) {
+			int64_t g = r * cols + k;
+			if (g >= a && g < b) {
+				uint16_t above = r < 2 ? L->seed : L->row_start[2*(r - 2) + k];
+				L->row_start[2*r + k] = (uint16_t)(above + d[g]);
+			}
+		}
+	}
+	/*the last pixel of each column parity before b, in b - 1's row*/
+	if (b > a) {
+		r = (b - 1) / cols;
+		s = r * cols;
+		for (k = 0; k < 2; k++) {
+			uint16_t v;
+			if (s + k >= b) {
+				continue;
+			}
+			if (s + k >= a) {
+				v = L->row_start[2*r + k];
+				i = s + k + 2;
+			} else {
+				v = c->cur[k];
+				i = a + ((a ^ k) & 1);
+			}
+			for (; i < b; i += 2) {
+				v = (uint16_t)(v + d[i]);
+			}
+			cur[k] = v;
+		}
+	} else {
+		cur[0] = c->cur[0];
+		cur[1] = c->cur[1];
+	}
+	if (j + 1 < L->nchunks) {
+		L->chunks[j + 1].cur[0] = cur[0];
+		L->chunks[j + 1].cur[1] = cur[1];
+	}
+	c->state = SC_READY;
+	ctx->ready[ctx->ready_tail++] = c;
+}
+
+/*Under the lock, after a chunk of L is decoded: sync and number the chunks that can be*/
+static void split_advance (SPLIT_CTX *ctx, SPLIT_LAYER *L, int id) {
+	while (L->status == 0 && L->front < L->nchunks && L->chunks[L->front].state == SC_DECODED) {
+		int f = L->front;
+		SPLIT_CHUNK *c = &L->chunks[f];
+		if (c->status != 0) {
+			split_fail_layer(ctx, L, id);
+			return;
+		}
+		if (f == 0) {
+			c->first = 0;
+			c->a = 0;
+		} else {
+			SPLIT_CHUNK *p = &L->chunks[f - 1];
+			if (split_sync(p, c) != 0) {
+				split_fail_layer(ctx, L, id);
+				return;
+			}
+			c->a = p->a + (p->count - p->first);
+			split_finish_chunk(ctx, L, f - 1);
+		}
+		if (f == L->nchunks - 1) {
+			/*Too few symbols, or the last pixel's code runs past the layer's data (it is the last symbol
+			  decoded, and the decode stopped past the end): truncated or corrupt, let the normal decoder
+			  report it. With more symbols than pixels, the last pixel ends where a later symbol starts,
+			  inside the data.*/
+			int64_t total = c->a + (c->count - c->first);
+			if (total < L->need || (total == L->need && c->end_pos > c->end_bit)) {
+				split_fail_layer(ctx, L, id);
+				return;
+			}
+			split_finish_chunk(ctx, L, f);
+		}
+		L->front++;
+	}
+}
+
+/*Add up chunk c into the layer: each pixel is the one two to its left (or the row start) plus its
+  difference. The output is written once*/
+static void split_add_chunk (SPLIT_LAYER *L, SPLIT_CHUNK *ch) {
+	int64_t cols;
+	const uint16_t *src = ch->buf->deltas + ch->first;
+	int64_t g = ch->a, b = ch->b;
+	uint16_t p0 = ch->cur[0], p1 = ch->cur[1];
+	if (L->bytes != NULL) {	/*CAMF*/
+		for (; g < b; g++) {
+			p0 = (uint16_t)(p0 + *src++);
+			L->bytes[g] = (uint8_t)p0;
+		}
+		return;
+	}
+	cols = L->out->dim[0];
+	while (g < b) {
+		int64_t r = g / cols;
+		int c = (int)(g - r * cols);
+		int end = (b - r * cols < cols) ? (int)(b - r * cols) : (int)cols;
+		uint16_t *row = L->out->data + r * cols;
+		if (c == 0) {
+			p0 = row[0] = L->row_start[2*r];
+			src++;
+			c = 1;
+		}
+		if (c == 1 && c < end) {
+			p1 = row[1] = L->row_start[2*r + 1];
+			src++;
+			c = 2;
+		}
+		if ((c & 1) && c < end) {
+			p1 = (uint16_t)(p1 + *src++);
+			row[c++] = p1;
+		}
+		for (; c + 1 < end; c += 2) {
+			p0 = (uint16_t)(p0 + src[0]);
+			p1 = (uint16_t)(p1 + src[1]);
+			src += 2;
+			row[c] = p0;
+			row[c + 1] = p1;
+		}
+		if (c < end) {
+			p0 = (uint16_t)(p0 + *src++);
+			row[c] = p0;
+		}
+		g = r * cols + end;
+	}
+}
+
+static void split_lock (SPLIT_CTX *ctx) {
+	#if THREADED
+	pthread_mutex_lock(&ctx->lock);
+	#else
+	(void)ctx;
+	#endif
+}
+
+static void split_unlock (SPLIT_CTX *ctx) {
+	#if THREADED
+	pthread_mutex_unlock(&ctx->lock);
+	#else
+	(void)ctx;
+	#endif
+}
+
+static void split_wake (SPLIT_CTX *ctx) {
+	#if THREADED
+	pthread_cond_broadcast(&ctx->cond);
+	#else
+	(void)ctx;
+	#endif
+}
+
+/*Under the lock: chunk c was decoded (or failed)*/
+static void split_decoded (SPLIT_CTX *ctx, SPLIT_CHUNK *c, int id) {
+	SPLIT_LAYER *L = &ctx->layers[c->layer];
+	c->state = SC_DECODED;
+	if (L->status != 0) {
+		split_buf_put(ctx, id, c);
+		c->state = SC_DONE;
+		if (--ctx->outstanding == 0) {
+			split_wake(ctx);
+		}
+	} else {
+		int before = ctx->ready_tail;
+		split_advance(ctx, L, id);
+		if (ctx->ready_tail != before || L->status != 0) {
+			split_wake(ctx);
+		}
+	}
+}
+
+/*A worker: the caller and threads - 1 more. Work, best first: a chunk it decoded that is ready to add
+  up (its differences are still in this CPU's cache), a whole stream, a chunk to decode, any chunk
+  ready to add up. Until all is done*/
+static void* split_worker (void *varg) {
+	SPLIT_WARG *w = (SPLIT_WARG*)varg;
+	SPLIT_CTX *ctx = w->ctx;
+	int id = w->id;
+	split_lock(ctx);
+	for (;;) {
+		SPLIT_CHUNK *c = NULL;
+		int i;
+		while (ctx->ready_head < ctx->ready_tail && ctx->ready[ctx->ready_head]->state != SC_READY) {
+			ctx->ready_head++;
+		}
+		for (i = ctx->ready_head; i < ctx->ready_tail; i++) {
+			if (ctx->ready[i]->state == SC_READY && ctx->ready[i]->owner == id) {
+				c = ctx->ready[i];
+				break;
+			}
+		}
+		if (c == NULL && ctx->next_whole < ctx->nwhole) {
+			EXTRACT_MT_ARGS *a = ctx->whole[ctx->next_whole++];
+			split_unlock(ctx);
+			if (a->x3_camf_data != NULL) {
+				extract_camf_mt(a);
+			} else {
+				extract_single_layer_mt(a);
+			}
+			split_lock(ctx);
+			if (--ctx->outstanding == 0) {
+				split_wake(ctx);
+			}
+			continue;
+		}
+		if (c == NULL && ctx->next_job < ctx->njobs) {
+			c = ctx->jobs[ctx->next_job++];
+			if (ctx->layers[c->layer].status != 0) {	/*the stream failed: nothing to do*/
+				c->state = SC_DONE;
+				if (--ctx->outstanding == 0) {
+					split_wake(ctx);
+				}
+				continue;
+			}
+			c->state = SC_DECODING;
+			c->owner = id;
+			split_unlock(ctx);
+			c->status = -1;
+			c->buf = split_buf_get(ctx, id);
+			if (c->buf != NULL && c->buf->cap != 0) {
+				split_decode_chunk(c);
+				if (ctx->layers[c->layer].bytes != NULL && c->status == 0) {	/*CAMF: sum the differences here, not under the lock*/
+					const uint16_t *d = c->buf->deltas;
+					uint16_t sum = 0;
+					int64_t g;
+					for (g = 0; g < c->count; g++) {
+						sum = (uint16_t)(sum + d[g]);
+					}
+					c->dsum = sum;
+				}
+			}
+			split_lock(ctx);
+			split_decoded(ctx, c, id);
+			continue;
+		}
+		if (c == NULL && ctx->ready_head < ctx->ready_tail) {
+			c = ctx->ready[ctx->ready_head++];	/*the head is READY (see above)*/
+		}
+		if (c != NULL) {
+			c->state = SC_ADDING;
+			split_unlock(ctx);
+			split_add_chunk(&ctx->layers[c->layer], c);
+			split_buf_put(ctx, id, c);
+			split_lock(ctx);
+			c->state = SC_DONE;
+			if (--ctx->outstanding == 0) {
+				split_wake(ctx);
+			}
+			continue;
+		}
+		if (ctx->outstanding == 0) {
+			break;
+		}
+		#if THREADED
+		pthread_cond_wait(&ctx->cond, &ctx->lock);
+		#else
+		break;	/*can't happen: one worker always has work until all is done*/
+		#endif
+	}
+	split_unlock(ctx);
+	while (ctx->spare[id] != NULL) {	/*this thread's buffers: freed here, in parallel*/
+		SPLIT_BUF *b = ctx->spare[id];
+		ctx->spare[id] = b->next;
+		free(b->deltas);
+		free(b);
+	}
+	return 0;
+}
+
+/******************************************************************************
+* Function Name: extract_x3_raw_buf_split
+* Details/Notes: See x3fsak.h. threads <= 2 uses extract_x3_raw_buf_mt (whose
+*					2 thread layout is already the fastest for 2).
+******************************************************************************/
+int extract_x3_raw_buf_split(uint8_t* raw_file, uint64_t file_size, X3_DIRECTORY *x3f_directory, X3_RAW_DATA* raw_data, X3_CAMF_DATA* x3_camf_data, int threads) {
+	X3_DICT_IMAGQ *q_header;
+	X3_DICT_CAMF *camf_header;
+	X3_DIR_ENTRY *imag_entry;
+	X3_DIRECTORY_INDEX dir_index;
+	HUFF_LUT lut, camf_lut;
+	EXTRACT_MT_ARGS args[4];
+	SPLIT_CTX *ctx;
+	SPLIT_WARG warg[SPLIT_MAX_THREADS];
+	uint64_t layer_start, layer_end, section_end, total_bytes = 0;
+	uint8_t *camf_offset = 0;
+	int camf_data_size;
+	int i, j, njobs, budget, status = 0;
+	#if THREADED
+	pthread_t tid[SPLIT_MAX_THREADS];
+	int started[SPLIT_MAX_THREADS];
+	#endif
+
+	if (threads <= X3_THREADS_2) {
+		return extract_x3_raw_buf_mt(raw_file, file_size, x3f_directory, raw_data, x3_camf_data, threads);
+	}
+	if (threads > SPLIT_MAX_THREADS) {
+		threads = SPLIT_MAX_THREADS;
+	}
+	if (raw_file == NULL || x3f_directory == NULL || raw_data == NULL || x3_camf_data == NULL) {
+		X3_ERR("ERROR: extract_x3_raw_buf_split: NULL argument\n");
+		return -1;
+	}
+	/*The same checks as extract_x3_raw_buf_mt*/
+	get_dir_entry (x3f_directory, &dir_index);
+	if (dir_index.x3_imag_index == X3_DIR_INDEX_NONE || dir_index.x3_camf_index == X3_DIR_INDEX_NONE) {
+		X3_ERR("ERROR: extract_x3_raw_buf_split: no supported RAW or CAMF section in this file\n");
+		return -1;
+	}
+	imag_entry  = &(x3f_directory->entries[dir_index.x3_imag_index]);
+	q_header    = &(imag_entry->header.x3_imagQ);
+	camf_header = &(x3f_directory->entries[dir_index.x3_camf_index].header.x3_camf);
+	section_end = (uint64_t)imag_entry->offset + imag_entry->size;
+	if (section_end > file_size || imag_entry->size < sizeof(X3_DICT_IMAGQ)) {
+		X3_ERR("ERROR: extract_x3_raw_buf_split: RAW section does not fit the file\n");
+		return -1;
+	}
+	layer_start = (uint64_t)imag_entry->offset + sizeof(X3_DICT_IMAGQ);
+	for (i = 0; i < 3; i++) {
+		X3_RAW_LAYER *out = &(raw_data->layers[i]);
+		layer_end = layer_start + q_header->data_sizes[i];
+		if (q_header->data_sizes[i] > INT32_MAX || layer_end > section_end) {
+			X3_ERR("ERROR: extract_x3_raw_buf_split: layer %d runs past the RAW section\n",i);
+			return -1;
+		}
+		if (out->data == NULL || out->dim[0] < 2 || out->dim[1] < 1 || (uint64_t)out->dim[0] * out->dim[1] > INT32_MAX) {
+			X3_ERR("ERROR: extract_x3_raw_buf_split: layer %d output is %u x %u\n",i,(unsigned)out->dim[0],(unsigned)out->dim[1]);
+			return -1;
+		}
+		args[i].raw_data_buffer = raw_file + layer_start;
+		args[i].data_len        = (int)q_header->data_sizes[i];
+		args[i].data_avail      = (file_size - layer_start > INT32_MAX) ? INT32_MAX : (int)(file_size - layer_start);
+		args[i].status          = -1;
+		args[i].seed            = q_header->seeds[i];
+		args[i].x3f_layer       = out;
+		args[i].x3_camf_data    = NULL;
+		args[i].huff_lut        = &lut;
+		total_bytes += q_header->data_sizes[i];
+		layer_start = layer_end + (16 - (q_header->data_sizes[i] % 16)) % 16;
+	}
+	if (populate_huff_lut_from_table_justified_v2 ((uint8_t*)q_header->huf_table, X3_HUF_ENTRIES(q_header->huf_table), &lut) != 0 ||
+	    populate_huff_lut_from_table_justified_v3 ((uint8_t*)(camf_header->x3_camf_v5.huf_table), X3_HUF_ENTRIES(camf_header->x3_camf_v5.huf_table), &camf_lut) != 0) {
+		return -1;
+	}
+	if (camf_payload(raw_file, file_size, &(x3f_directory->entries[dir_index.x3_camf_index]), &camf_offset, &camf_data_size) != 0) {
+		return -1;
+	}
+	args[3].raw_data_buffer = camf_offset;
+	args[3].data_len        = camf_data_size;
+	args[3].data_avail      = camf_data_size;
+	args[3].status          = -1;
+	args[3].seed            = camf_header->x3_camf_v5.seed;
+	args[3].x3f_layer       = NULL;
+	args[3].x3_camf_data    = x3_camf_data;
+	args[3].huff_lut        = &camf_lut;
+
+	ctx = calloc(1, sizeof(SPLIT_CTX));
+	if (ctx == NULL) {
+		return extract_x3_raw_buf_mt(raw_file, file_size, x3f_directory, raw_data, x3_camf_data, X3_THREADS_2);
+	}
+	/*Cut each stream (layers, CAMF) into chunks of about SPLIT_CHUNK_BYTES, and at least
+	  SPLIT_CHUNKS_PER_THREAD per thread in proportion to its coded size. A stream left in one piece is a
+	  whole-stream job (and is marked done: the fallback skips it)*/
+	total_bytes += (uint64_t)args[3].data_len;
+	budget = threads * SPLIT_CHUNKS_PER_THREAD;
+	njobs = 0;
+	for (i = 0; i < 4; i++) {
+		SPLIT_LAYER *L = &ctx->layers[i];
+		int64_t len = args[i].data_len, est;
+		int n = (int)((len * budget + (int64_t)total_bytes / 2) / (int64_t)total_bytes);
+		if (n < len / SPLIT_CHUNK_BYTES) n = (int)(len / SPLIT_CHUNK_BYTES);
+		if (n > len / SPLIT_MIN_CHUNK) n = (int)(len / SPLIT_MIN_CHUNK);
+		if (i < 3) {
+			L->out  = args[i].x3f_layer;
+			L->seed = (uint16_t)args[i].seed;
+			L->need = (int64_t)L->out->dim[0] * L->out->dim[1];
+			if (L->out->dim[0] % 2 != 0) n = 1;	/*odd widths: not split (none known)*/
+		} else {
+			L->bytes = x3_camf_data->data;
+			L->need = x3_camf_data->data_size;
+			if (L->bytes == NULL || L->need < 1) n = 1;	/*extract_camf gives the error*/
+		}
+		if (n > 1) {
+			L->chunks = calloc((size_t)n, sizeof(SPLIT_CHUNK));
+			if (i < 3) {
+				L->row_start = malloc((size_t)L->out->dim[1] * 2 * sizeof(uint16_t));
+			}
+		}
+		if (n <= 1 || L->chunks == NULL || (i < 3 && L->row_start == NULL)) {
+			ctx->whole[ctx->nwhole++] = &args[i];
+			L->status = 1;	/*decoded whole*/
+			continue;
+		}
+		L->nchunks = n;
+		est = L->need / n + L->need / n / 4 + 65536;	/*one chunk's share and some, grows if needed*/
+		if (est > ctx->cap0) ctx->cap0 = est;
+		njobs += n;
+	}
+	ctx->jobs = malloc((size_t)(njobs + 1) * sizeof(SPLIT_CHUNK*));
+	ctx->ready = malloc((size_t)(njobs + 1) * sizeof(SPLIT_CHUNK*));
+	if (ctx->jobs == NULL || ctx->ready == NULL) {
+		for (i = 0; i < 4; i++) {	/*decode the split streams whole too*/
+			if (ctx->layers[i].status == 0) {
+				ctx->whole[ctx->nwhole++] = &args[i];
+				ctx->layers[i].status = 1;
+			}
+		}
+		njobs = 0;
+	}
+	ctx->njobs = 0;
+	for (i = 0; i < 4; i++) {
+		int s = (i + 3) % 4;	/*CAMF's chunks first*/
+		SPLIT_LAYER *L = &ctx->layers[s];
+		int64_t len = args[s].data_len;
+		if (L->status != 0) {
+			continue;
+		}
+		for (j = 0; j < L->nchunks; j++) {
+			SPLIT_CHUNK *c = &L->chunks[j];
+			c->stream     = args[s].raw_data_buffer;
+			c->data_avail = args[s].data_avail;
+			c->start_bit  = (len * j / L->nchunks) * 8;
+			c->end_bit    = (j == L->nchunks - 1) ? len * 8 : (len * (j + 1) / L->nchunks) * 8;
+			c->lut        = s < 3 ? &lut : &camf_lut;
+			c->flut       = s < 3 ? &ctx->flut : &ctx->camf_flut;
+			c->layer      = s;
+			c->last       = j == L->nchunks - 1;
+			ctx->jobs[ctx->njobs++] = c;
+		}
+		L->chunks[0].cur[0] = (uint16_t)args[s].seed;	/*CAMF: the byte before the first*/
+	}
+	split_lut_build(&camf_lut, &ctx->camf_flut);
+	split_lut_build(&lut, &ctx->flut);
+	ctx->outstanding = ctx->nwhole + ctx->njobs;
+
+	#if THREADED
+	pthread_mutex_init(&ctx->lock, NULL);
+	pthread_cond_init(&ctx->cond, NULL);
+	for (i = 1; i < threads; i++) {
+		warg[i].ctx = ctx;
+		warg[i].id = i;
+		started[i] = pthread_create(&tid[i], NULL, split_worker, &warg[i]) == 0;	/*if one fails, the others take its jobs*/
+	}
+	#endif
+	warg[0].ctx = ctx;
+	warg[0].id = 0;
+	split_worker(&warg[0]);
+	#if THREADED
+	for (i = 1; i < threads; i++) {
+		if (started[i]) {
+			pthread_join(tid[i], NULL);
+		}
+	}
+	pthread_cond_destroy(&ctx->cond);
+	pthread_mutex_destroy(&ctx->lock);
+	#endif
+
+	for (i = 0; i < 4; i++) {
+		SPLIT_LAYER *L = &ctx->layers[i];
+		if (L->status < 0) {
+			X3_ERR("WARNING: extract_x3_raw_buf_split: stream %d did not split cleanly, decoding it in one piece\n",i);
+			if (i == 3) {
+				extract_camf_mt(&args[3]);
+			} else {
+				extract_single_layer_mt(&args[i]);
+			}
+		}
+		if (L->status != 0) {
+			status |= args[i].status;	/*decoded whole: its own status*/
+		}
+		free(L->chunks);
+		free(L->row_start);
+	}
+	for (i = 0; i < threads; i++) {
+		while (ctx->spare[i] != NULL) {
+			SPLIT_BUF *b = ctx->spare[i];
+			ctx->spare[i] = b->next;
+			free(b->deltas);
+			free(b);
+		}
+	}
+	free(ctx->jobs);
+	free(ctx->ready);
+	free(ctx);
+	return status != 0 ? -1 : 0;
+}

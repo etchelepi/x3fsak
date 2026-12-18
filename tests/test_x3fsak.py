@@ -90,6 +90,7 @@ def test_rejects_non_x3f():
 	buffers += [rng.integers(0, 256, 65536, dtype=np.uint8) for _ in range(20)]
 	for buf in buffers:
 		_raises_value_error(LIB.extract_raw_data, buf)
+		_raises_value_error(LIB.extract_raw_data_fast, buf, 8)
 		_raises_value_error(LIB.extract_camf_data, buf)
 
 
@@ -113,6 +114,8 @@ def test_corrupt_directory():
 	for name, buf in cases.items():
 		msg = _raises_value_error(LIB.extract_raw_data, buf)
 		assert "truncated or corrupt" in msg, (name, msg)
+		msg = _raises_value_error(LIB.extract_raw_data_fast, buf, 8)
+		assert "truncated or corrupt" in msg, (name, msg)
 
 
 def test_real_files():
@@ -131,11 +134,55 @@ def test_real_files():
 		assert np.array_equal(LIB.extract_camf_data(buf), camf), path
 		one = LIB.extract_raw_data(buf, threads=1)
 		assert all(np.array_equal(a, b) for a, b in zip(one, (bottom, middle, top, camf))), path
+		for threads in (None, 3, 4, 7, 16):
+			fast = LIB.extract_raw_data_fast(buf, threads)
+			assert all(np.array_equal(a, b) for a, b in zip(fast, one)), (path, threads)
 		wb = LIB.get_camf_matrix(camf, "SunlightWBGain")
 		assert wb is not None and wb.shape == (3,), path
 		assert LIB.get_camf_matrix(camf, "NoSuchCamfName") is None
 		_raises_value_error(LIB.get_camf_matrix, camf, "IncludeBlocks")	# a property list, not a matrix
 		print("  decoded %s: top %s, bottom %s" % (os.path.basename(path), top.shape, bottom.shape))
+
+
+def _decode_or_error(fn, buf, *args):
+	try:
+		return fn(buf, *args)
+	except ValueError:
+		return "error"
+
+
+def test_split_on_corrupt_layers():
+	"""Damaged layer data: extract_raw_data_fast gives exactly what the 1 thread decode gives (the same
+	garbage, or the same error), however the damage lands relative to its pieces."""
+	folder = os.environ.get("X3FSAK_TEST_DIR")
+	files = sorted(glob.glob(os.path.join(folder, "*.X3F"))) if folder else []
+	if not files:
+		_skip("set X3FSAK_TEST_DIR to a folder of Quattro X3Fs to test damaged layers")
+	good = np.fromfile(files[0], dtype=np.uint8)
+	rng = np.random.default_rng(99)
+	# The RAW section is most of the file: damage its middle 80%
+	lo, hi = len(good) // 10, len(good) * 9 // 10
+	cases = []
+	for n in (1, 16, 4096):
+		buf = good.copy()
+		for start in rng.integers(lo, hi - n, 3):
+			buf[start:start + n] = rng.integers(0, 256, n, dtype=np.uint8)
+		cases.append(("%d random bytes x3" % n, buf))
+	buf = good.copy()
+	buf[lo:hi] = 0xFF
+	cases.append(("all ones", buf))
+	buf = good.copy()
+	buf[lo:hi] = 0
+	cases.append(("all zeros", buf))
+	for name, buf in cases:
+		ref = _decode_or_error(LIB.extract_raw_data, buf, 1)
+		for threads in (3, 8, 16):
+			fast = _decode_or_error(LIB.extract_raw_data_fast, buf, threads)
+			if isinstance(ref, str) or isinstance(fast, str):
+				assert isinstance(ref, str) and isinstance(fast, str), (name, threads, ref if isinstance(ref, str) else fast)
+			else:
+				assert all(np.array_equal(a, b) for a, b in zip(fast, ref)), (name, threads)
+		print("  %s: %s" % (name, "error in both" if isinstance(ref, str) else "same output"))
 
 
 def run_all():
